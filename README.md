@@ -7,6 +7,8 @@ persisted so it's the current theme everywhere else.
 One script, no dependencies beyond `fzf` (installed via Homebrew), works
 under bash 3.2+, bash 5, and zsh.
 
+<img src="omaterm-demo.gif" alt="omaterm demo: downloading themes, applying them live, and the fzf picker" width="800">
+
 ## Install
 
 ```bash
