@@ -1,0 +1,857 @@
+#!/usr/bin/env bash
+
+# omaterm — pick a theme with fzf (with live color preview),
+# persist it as the current theme, and apply it to the shell itself.
+#
+# Usage:
+#   omaterm                 # fzf picker (no argument)
+#   omaterm <theme>         # theme name from the themes dir
+#   omaterm <dir>           # theme directory
+#   omaterm <file.toml>     # apply a colors file as-is
+#   omaterm --apply         # apply the currently persisted theme (no picker)
+#   omaterm --bash-complete # print completion candidates (for bash-completion)
+#   omaterm --install       # copy to ~/.local/bin + install bash completion
+#   omaterm --download-themes # fetch upstream themes into the themes dir
+#
+# Flags (usable with any of the above, e.g. `omaterm --no-interpolate nord`):
+#   --no-interpolate        skip the extended 256-color palette generation.
+#                           By default, colors 16-255 are generated from the
+#                           theme's base16 colors via trilinear interpolation
+#                           in CIELAB (plus a LAB-interpolated grayscale
+#                           ramp) and pushed with OSC 4 — so terminals that
+#                           don't generate the 256 palette natively get it
+#                           anyway. The fzf preview always skips it to stay
+#                           responsive.
+#   --interpolate           accepted for backwards compatibility; it is the
+#                           default, so this is a no-op.
+#
+# Color sequences are written to the controlling terminal as ONE atomic
+# write, so a preview killed mid-flight can never leave a half-applied
+# theme. While cycling through the fzf list, each theme is applied to the
+# window live; cancelling restores the previously persisted theme.
+#
+# Source it (`. omaterm` or `source omaterm`) to
+# also apply the theme to the current shell session by exporting:
+#   OMARCHY_THEME            theme name
+#   OMARCHY_THEME_DIR        source directory of the theme
+#   OMARCHY_COLORS_FILE      path to the colors.toml that was applied
+#   OMARCHY_BACKGROUND/FOREGROUND/ACCENT   hex colors (with '#')
+#   OMARCHY_COLOR_<KEY>      every entry in colors.toml, uppercased
+#
+# Works when executed or sourced, under bash (3.2+) or zsh.
+
+THEMES_DIR="${OMARCHY_THEMES_DIR:-$HOME/.config/omarchy/themes}"
+STATE_DIR="${OMARCHY_STATE_DIR:-$HOME/.local/state/omarchy/current/theme}"
+THEME_FILE="$STATE_DIR/colors.toml"
+
+# Path of this script (works when executed or sourced, bash or zsh)
+if [[ -n "${ZSH_VERSION:-}" ]]; then
+  eval '_OMARCHY_SCRIPT=${(%):-%x}'
+else
+  _OMARCHY_SCRIPT="${BASH_SOURCE[0]:-$0}"
+fi
+
+COLORS=""      # lines of "key=hex" (no leading '#')
+PALETTE=""     # resolved ANSI 0-15 palette, one hex color per line
+EXT_PALETTE="" # generated 256-palette entries 16-255, one hex per line
+B8LAB=""       # base-8 colors as "L,a,b" lines (CIELAB, scaled x1000)
+INTERPOLATE=1  # on by default; --no-interpolate disables (preview forces off)
+CV=""          # last cget() result
+BATCH=""       # last built escape-sequence batch
+ESC=$'\033'    # real ESC byte
+
+# sRGB linearization table: LIN[c] = round(linearize(c/255) * 65536), and a
+# 2-char hex table for byte -> "rr" conversion. Both are pure math/lookup,
+# kept as space-separated strings so no subprocess is ever needed.
+LIN_TABLE="0 20 40 60 80 99 119 139 159 179 199 219 241 264 288 313 340 367 396 427 458 491 526 562 599 637 677 718 761 805 851 898 947 997 1048 1101 1156 1212 1270 1330 1391 1453 1517 1583 1651 1720 1791 1863 1937 2013 2090 2170 2250 2333 2418 2504 2592 2681 2773 2866 2961 3058 3157 3258 3360 3464 3570 3678 3788 3900 4014 4129 4247 4366 4488 4611 4736 4864 4993 5124 5257 5392 5530 5669 5810 5953 6099 6246 6395 6547 6701 6856 7014 7174 7336 7500 7666 7834 8004 8177 8352 8529 8708 8889 9072 9258 9446 9636 9828 10022 10219 10418 10619 10822 11028 11236 11446 11658 11873 12090 12309 12531 12754 12981 13209 13440 13673 13909 14147 14387 14629 14874 15122 15372 15624 15878 16135 16394 16656 16920 17187 17456 17727 18001 18278 18556 18838 19121 19408 19696 19988 20281 20578 20876 21178 21481 21788 22096 22408 22722 23038 23357 23679 24003 24329 24659 24991 25325 25662 26002 26344 26689 27036 27387 27739 28095 28453 28813 29177 29543 29911 30283 30657 31033 31413 31795 32180 32567 32957 33350 33746 34144 34545 34949 35355 35765 36177 36591 37009 37429 37852 38278 38707 39138 39572 40009 40449 40892 41337 41786 42237 42691 43147 43607 44069 44534 45003 45474 45947 46424 46904 47386 47871 48360 48851 49345 49842 50342 50844 51350 51859 52370 52884 53402 53922 54445 54972 55501 56033 56568 57106 57647 58191 58738 59288 59841 60397 60956 61518 62083 62651 63222 63796 64373 64953 65536"
+HEX_TABLE="00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20 21 22 23 24 25 26 27 28 29 2a 2b 2c 2d 2e 2f 30 31 32 33 34 35 36 37 38 39 3a 3b 3c 3d 3e 3f 40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f 50 51 52 53 54 55 56 57 58 59 5a 5b 5c 5d 5e 5f 60 61 62 63 64 65 66 67 68 69 6a 6b 6c 6d 6e 6f 70 71 72 73 74 75 76 77 78 79 7a 7b 7c 7d 7e 7f 80 81 82 83 84 85 86 87 88 89 8a 8b 8c 8d 8e 8f 90 91 92 93 94 95 96 97 98 99 9a 9b 9c 9d 9e 9f a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 aa ab ac ad ae af b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 ba bb bc bd be bf c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 ca cb cc cd ce cf d0 d1 d2 d3 d4 d5 d6 d7 d8 d9 da db dc dd de df e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 ea eb ec ed ee ef f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 fa fb fc fd fe ff"
+
+# Table lookups (pure builtin). bash gets real arrays; zsh splits the tables
+# once at load via eval (kept in quotes so bash never parses zsh syntax).
+if [[ -n "${BASH_VERSION:-}" ]]; then
+  eval 'LIN_TBL_A=($LIN_TABLE)'
+  eval 'HEX_TBL_A=($HEX_TABLE)'
+  eval 'lin_get() { LIN_V="${LIN_TBL_A[$1]}"; }'
+  eval 'hex_get() { HEX_V="${HEX_TBL_A[$1]}"; }'
+else
+  eval 'LIN_TBL_A=(${=LIN_TABLE})'
+  eval 'HEX_TBL_A=(${=HEX_TABLE})'
+  lin_get() { LIN_V="${LIN_TBL_A[$(( $1 + 1 ))]}"; }
+  hex_get() { HEX_V="${HEX_TBL_A[$(( $1 + 1 ))]}"; }
+fi
+
+# Look up a color key into global CV (empty if missing). Pure builtin string
+# matching, no subprocesses — the fzf preview must stay fast enough to keep
+# up with the cursor.
+cget() {
+  local prefix="$1=" line rest="$COLORS"
+  CV=""
+  while [[ "$rest" == *$'\n'* || -n "$rest" ]]; do
+    line="${rest%%$'\n'*}"
+    if [[ "$line" == "$prefix"* ]]; then
+      CV="${line#*=}"
+      return 0
+    fi
+    if [[ "$line" == "$rest" ]]; then
+      rest=""
+    else
+      rest="${rest#*$'\n'}"
+    fi
+  done
+  return 1
+}
+
+# Parse a colors.toml file into the global COLORS string
+parse_colors() {
+  local file="$1" key val
+  COLORS=""
+
+  while IFS='=' read -r key val; do
+    key="${key//[[:space:]]/}"
+
+    # Trim leading/trailing whitespace
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+
+    # Extract quoted values as-is (they contain '#'); otherwise strip
+    # an unquoted trailing comment
+    if [[ "$val" == \"* ]]; then
+      val="${val#\"}"
+      val="${val%%\"*}"
+    elif [[ "$val" == \'* ]]; then
+      val="${val#\'}"
+      val="${val%%\'*}"
+    else
+      val="${val%%\#*}"
+    fi
+
+    # Store hex colors without the leading '#'
+    val="${val#\#}"
+
+    if [[ -n "$key" && -n "$val" ]]; then
+      COLORS="$COLORS$key=$val
+"
+    fi
+  done < <(grep -E '^[a-zA-Z0-9_]+[[:space:]]*=' "$file")
+}
+
+# Resolve ANSI 0-15 with fallbacks for semantic colors.toml files
+resolve_palette() {
+  PALETTE=""
+  cget color0;  [[ -n "$CV" ]] || cget background;        PALETTE="$PALETTE$CV"$'\n'
+  cget color1;  [[ -n "$CV" ]] || cget red;               PALETTE="$PALETTE$CV"$'\n'
+  cget color2;  [[ -n "$CV" ]] || cget green;             PALETTE="$PALETTE$CV"$'\n'
+  cget color3;  [[ -n "$CV" ]] || cget yellow;            PALETTE="$PALETTE$CV"$'\n'
+  cget color4;  [[ -n "$CV" ]] || cget blue;              PALETTE="$PALETTE$CV"$'\n'
+  cget color5;  [[ -n "$CV" ]] || cget magenta;           PALETTE="$PALETTE$CV"$'\n'
+  cget color6;  [[ -n "$CV" ]] || cget cyan;              PALETTE="$PALETTE$CV"$'\n'
+  cget color7;  [[ -n "$CV" ]] || cget foreground;        PALETTE="$PALETTE$CV"$'\n'
+  cget color8;  [[ -n "$CV" ]] || cget muted;             PALETTE="$PALETTE$CV"$'\n'
+  cget color9;  [[ -n "$CV" ]] || cget bright_red;        PALETTE="$PALETTE$CV"$'\n'
+  cget color10; [[ -n "$CV" ]] || cget bright_green;      PALETTE="$PALETTE$CV"$'\n'
+  cget color11; [[ -n "$CV" ]] || cget bright_yellow;     PALETTE="$PALETTE$CV"$'\n'
+  cget color12; [[ -n "$CV" ]] || cget bright_blue;       PALETTE="$PALETTE$CV"$'\n'
+  cget color13; [[ -n "$CV" ]] || cget bright_magenta;    PALETTE="$PALETTE$CV"$'\n'
+  cget color14; [[ -n "$CV" ]] || cget bright_cyan;       PALETTE="$PALETTE$CV"$'\n'
+  cget color15; [[ -n "$CV" ]] || cget bright_foreground; PALETTE="$PALETTE$CV"$'\n'
+}
+
+# Set globals R G B from a 6-digit hex string. bash fast path via eval so
+# zsh never has to parse bash-only substring syntax.
+if [[ -n "${BASH_VERSION:-}" ]]; then
+  eval 'hex_rgb() { R=$((16#${1:0:2})); G=$((16#${1:2:2})); B=$((16#${1:4:2})); }'
+else
+  hex_rgb() {
+    R=$((16#$(printf '%s' "$1" | cut -c1-2)))
+    G=$((16#$(printf '%s' "$1" | cut -c3-4)))
+    B=$((16#$(printf '%s' "$1" | cut -c5-6)))
+  }
+fi
+
+# --- 256-color palette generation (the --interpolate feature) ----------------
+#
+# Terminals should generate the 256-color palette from the user's base16
+# theme instead of shipping the fixed xterm palette: it keeps 256-color
+# programs consistent with the theme, and fixes the default cube's bad
+# dark-shade readability. Some terminals do this natively; --interpolate
+# forces it everywhere by emitting OSC 4 for indices 16-255.
+#
+# Algorithm (port of jake-stewart's gist, public domain):
+#   - the 8 base colors (PALETTE rows 0-7) become the corners of the
+#     216-color cube; trilinear interpolation in CIELAB (D65/sRGB) fills
+#     the cube, so apparent brightness is consistent across hues
+#   - for light themes the bg/fg corners are swapped by default, so the
+#     cube and gray ramp still run dark->light (color 16 stays dark, 231
+#     stays light), matching the default palette's semantics
+#   - the 24-step grayscale ramp is a LAB interpolation bg->fg, t = k/25
+#
+# Shell arithmetic is integer-only, so everything is fixed-point:
+#   - linear/companded RGB and LAB f(t): 16.16 (value * 65536)
+#   - LAB L/a/b: scaled x1000; cube/gray lerps use k/5 and k/25 numerators
+#     with truncating division (worst-case accumulated error ~3/1000 LAB
+#     units — invisible at 8-bit RGB)
+#   - sRGB <-> linear uses the LIN_TABLE (exact for 8-bit input) and, for
+#     the 1/2.4 power, x^(5/12) = (cbrt(x)^(1/4))^5 via binary-search
+#     cbrt + Newton integer sqrt — no floats, no subprocesses
+
+# Integer sqrt in 16.16 fixed-point: FS = sqrt(x) where x is 16.16.
+# Newton from g=65536 (>= sqrt for all 16.16 inputs <= 1.0), monotonically
+# from above; the decrement loop fixes the floor/ceil stall of integer div.
+fsqrt16() {
+  local n=$(( $1 * 65536 )) g prev
+  if (( n <= 0 )); then FS=0; return 0; fi
+  g=65536
+  while :; do
+    prev=$g
+    g=$(( (g + n / g) / 2 ))
+    (( g >= prev )) && break
+  done
+  while (( g * g > n )); do g=$((g - 1)); done
+  FS=$g
+}
+
+# sRGB -> CIELAB (D65). Uses globals R G B (0-255); sets LAB_L LAB_A LAB_B
+# (scaled x1000). Matrix/white-point constants are the float coefficients
+# * 65536, rounded; rows sum to the white point so pure white maps to
+# exactly L=100, a=b=0.
+rgb_to_lab() {
+  local lr lg lb Xi Yi Zi xr yr zr fx fy fz
+  lin_get "$R"; lr=$LIN_V
+  lin_get "$G"; lg=$LIN_V
+  lin_get "$B"; lb=$LIN_V
+
+  # XYZ, normalized by the D65 white point (results in 16.16)
+  Xi=$(( lr * 27031 + lg * 23434 + lb * 11825 ))
+  Yi=$(( lr * 13938 + lg * 46868 + lb * 4730 ))
+  Zi=$(( lr * 1267  + lg * 7811  + lb * 62279 ))
+  xr=$(( Xi / 62290 )); yr=$(( Yi / 65536 )); zr=$(( Zi / 71357 ))
+
+  # f(t) = t^(1/3) if t > (6/29)^3 else 7.787*t + 16/116   (16.16)
+  local lo hi mid t
+  if (( xr > 580 )); then
+    lo=0; hi=65600; t=$(( xr * 4294967296 ))
+    while (( lo < hi )); do
+      mid=$(( (lo + hi + 1) / 2 ))
+      if (( mid * mid * mid <= t )); then lo=$mid; else hi=$((mid - 1)); fi
+    done
+    fx=$lo
+  else
+    fx=$(( 7787 * xr / 1000 + 9039 ))
+  fi
+  if (( yr > 580 )); then
+    lo=0; hi=65600; t=$(( yr * 4294967296 ))
+    while (( lo < hi )); do
+      mid=$(( (lo + hi + 1) / 2 ))
+      if (( mid * mid * mid <= t )); then lo=$mid; else hi=$((mid - 1)); fi
+    done
+    fy=$lo
+  else
+    fy=$(( 7787 * yr / 1000 + 9039 ))
+  fi
+  if (( zr > 580 )); then
+    lo=0; hi=65600; t=$(( zr * 4294967296 ))
+    while (( lo < hi )); do
+      mid=$(( (lo + hi + 1) / 2 ))
+      if (( mid * mid * mid <= t )); then lo=$mid; else hi=$((mid - 1)); fi
+    done
+    fz=$lo
+  else
+    fz=$(( 7787 * zr / 1000 + 9039 ))
+  fi
+
+  # L = 116*fy - 16, a = 500*(fx-fy), b = 200*(fy-fz), scaled x1000
+  LAB_L=$(( ((116 * fy - 1048576) * 1000 + 32768) / 65536 ))
+  (( LAB_L < 0 )) && LAB_L=0
+  (( LAB_L > 100000 )) && LAB_L=100000
+  LAB_A=$(( ((fx - fy) * 500000 + 32768) / 65536 ))
+  LAB_B=$(( ((fy - fz) * 200000 + 32768) / 65536 ))
+}
+
+# CIELAB -> sRGB. Uses globals LAB_L LAB_A LAB_B (x1000); sets R G B (0-255,
+# clipped). Out-of-gamut linear values are clipped before companding.
+lab_to_rgb() {
+  local fy fx fz wx wy wz X Y Z rl gl bl q s1 s2 q2 q4 p s v lo hi mid t
+
+  fy=$(( ((LAB_L + 16000) * 65536 + 58000) / 116000 ))
+  fx=$(( fy + (LAB_A * 65536 + 250000) / 500000 ))
+  fz=$(( fy - (LAB_B * 65536 + 100000) / 200000 ))
+
+  # w(f) = f^3 if f > 6/29 else (f - 4/29) * 3*(6/29)^2   (16.16)
+  if (( fx > 13559 )); then wx=$(( fx * fx * fx / 4294967296 ))
+  else wx=$(( (fx - 9039) * 8416 / 65536 )); fi
+  if (( fy > 13559 )); then wy=$(( fy * fy * fy / 4294967296 ))
+  else wy=$(( (fy - 9039) * 8416 / 65536 )); fi
+  if (( fz > 13559 )); then wz=$(( fz * fz * fz / 4294967296 ))
+  else wz=$(( (fz - 9039) * 8416 / 65536 )); fi
+
+  # XYZ from the white point (16.16), then the inverse matrix (16.16)
+  X=$(( wx * 62290 / 65536 )); Y=$wy; Z=$(( wz * 71357 / 65536 ))
+  rl=$(( ( X * 212366 - Y * 100738 - Z * 32672 ) / 65536 ))
+  gl=$(( ( -X * 63522  + Y * 122946 + Z * 2723  ) / 65536 ))
+  bl=$(( ( X * 3647   - Y * 13371  + Z * 69286 ) / 65536 ))
+  (( rl < 0 )) && rl=0; (( rl > 65536 )) && rl=65536
+  (( gl < 0 )) && gl=0; (( gl > 65536 )) && gl=65536
+  (( bl < 0 )) && bl=0; (( bl > 65536 )) && bl=65536
+
+  # Companding: s = 1.055*lin^(1/2.4) - 0.055 (lin > 0.0031308) else 12.92*lin.
+  # lin^(1/2.4) = lin^(5/12) = (cbrt(lin)^(1/4))^5; cbrt by binary search,
+  # 4th root by two fsqrt16 calls. Result scaled back to 8-bit.
+  local chan=0
+  for v in "$rl" "$gl" "$bl"; do
+    if (( v > 205 )); then
+      lo=9596; hi=65536; t=$(( v * 4294967296 ))
+      while (( lo < hi )); do
+        mid=$(( (lo + hi + 1) / 2 ))
+        if (( mid * mid * mid <= t )); then lo=$mid; else hi=$((mid - 1)); fi
+      done
+      q=$lo
+      fsqrt16 "$q"; s1=$FS
+      fsqrt16 "$s1"; s2=$FS
+      q2=$(( (s2 * s2 + 32768) / 65536 ))
+      q4=$(( (q2 * q2 + 32768) / 65536 ))
+      p=$(( (q4 * s2 + 32768) / 65536 ))
+      s=$(( 1055 * p / 1000 - 3604 ))
+    else
+      s=$(( 1292 * v / 100 ))
+    fi
+    s=$(( (s * 255 + 32768) / 65536 ))
+    (( s < 0 )) && s=0
+    (( s > 255 )) && s=255
+    if (( chan == 0 )); then R=$s; elif (( chan == 1 )); then G=$s; else B=$s; fi
+    chan=$(( chan + 1 ))
+  done
+}
+
+# Fill EXT_PALETTE: the 240 generated palette entries (indices 16-255), one
+# rrggbb hex per line (line i is index 16+i), from PALETTE rows 0-7.
+# Returns 1 (leaving EXT_PALETTE untouched) if the base colors are unusable.
+interpolate_palette() {
+  local i=0 hex t r g b
+  local l0 a0 b0 l1 a1 b1 l2 a2 b2 l3 a3 b3 l4 a4 b4 l5 a5 b5 l6 a6 b6 l7 a7 b7
+  local c0l c0a c0b c1l c1a c1b c2l c2a c2b c3l c3a c3b
+  local c4l c4a c4b c5l c5a c5b cl ca cb
+
+  # Convert the 8 base colors (bg, red, green, yellow, blue, magenta, cyan,
+  # fg) to LAB
+  B8LAB=""
+  while IFS= read -r hex; do
+    (( i >= 8 )) && break
+    [[ "$hex" =~ ^[0-9a-fA-F]{6}$ ]] || return 1
+    hex_rgb "$hex"
+    rgb_to_lab
+    B8LAB="$B8LAB$LAB_L,$LAB_A,$LAB_B"$'\n'
+    i=$(( i + 1 ))
+  done <<< "$PALETTE"
+
+  # Read the 8 LAB triples back
+  {
+    IFS=, read -r l0 a0 b0
+    IFS=, read -r l1 a1 b1
+    IFS=, read -r l2 a2 b2
+    IFS=, read -r l3 a3 b3
+    IFS=, read -r l4 a4 b4
+    IFS=, read -r l5 a5 b5
+    IFS=, read -r l6 a6 b6
+    IFS=, read -r l7 a7 b7
+  } <<< "$B8LAB"
+
+  # Light theme (fg darker than bg): swap the bg/fg corners by default so
+  # the cube and gray ramp still run dark->light (color 16 stays dark, 231
+  # stays light), compatible with the default 256 palette's semantics.
+  if (( l7 < l0 )); then
+    t=$l0; l0=$l7; l7=$t
+    t=$a0; a0=$a7; a7=$t
+    t=$b0; b0=$b7; b7=$t
+  fi
+
+  # 216-color cube: trilinear LAB interpolation. Corner mapping matches the
+  # xterm layout: (r,g,b) axes run p0->p1 (R), p2->p3 (G), p4->p5 (B).
+  EXT_PALETTE=""
+  for (( r = 0; r < 6; r++ )); do
+    c0l=$(( l0 + r * (l1 - l0) / 5 )); c0a=$(( a0 + r * (a1 - a0) / 5 )); c0b=$(( b0 + r * (b1 - b0) / 5 ))
+    c1l=$(( l2 + r * (l3 - l2) / 5 )); c1a=$(( a2 + r * (a3 - a2) / 5 )); c1b=$(( b2 + r * (b3 - b2) / 5 ))
+    c2l=$(( l4 + r * (l5 - l4) / 5 )); c2a=$(( a4 + r * (a5 - a4) / 5 )); c2b=$(( b4 + r * (b5 - b4) / 5 ))
+    c3l=$(( l6 + r * (l7 - l6) / 5 )); c3a=$(( a6 + r * (a7 - a6) / 5 )); c3b=$(( b6 + r * (b7 - b6) / 5 ))
+    for (( g = 0; g < 6; g++ )); do
+      c4l=$(( c0l + g * (c1l - c0l) / 5 )); c4a=$(( c0a + g * (c1a - c0a) / 5 )); c4b=$(( c0b + g * (c1b - c0b) / 5 ))
+      c5l=$(( c2l + g * (c3l - c2l) / 5 )); c5a=$(( c2a + g * (c3a - c2a) / 5 )); c5b=$(( c2b + g * (c3b - c2b) / 5 ))
+      for (( b = 0; b < 6; b++ )); do
+        LAB_L=$(( c4l + b * (c5l - c4l) / 5 ))
+        LAB_A=$(( c4a + b * (c5a - c4a) / 5 ))
+        LAB_B=$(( c4b + b * (c5b - c4b) / 5 ))
+        lab_to_rgb
+        hex_get "$R"; local hr="$HEX_V"
+        hex_get "$G"; local hg="$HEX_V"
+        hex_get "$B"; local hb="$HEX_V"
+        EXT_PALETTE="$EXT_PALETTE$hr$hg$hb"$'\n'
+      done
+    done
+  done
+
+  # 24-step grayscale ramp: LAB interpolation between the (possibly swapped)
+  # dark and light corners, t = k/25 for k = 1..24
+  for (( i = 1; i <= 24; i++ )); do
+    LAB_L=$(( l0 + i * (l7 - l0) / 25 ))
+    LAB_A=$(( a0 + i * (a7 - a0) / 25 ))
+    LAB_B=$(( b0 + i * (b7 - b0) / 25 ))
+    lab_to_rgb
+    hex_get "$R"; local hr="$HEX_V"
+    hex_get "$G"; local hg="$HEX_V"
+    hex_get "$B"; local hb="$HEX_V"
+    EXT_PALETTE="$EXT_PALETTE$hr$hg$hb"$'\n'
+  done
+
+  return 0
+}
+
+# Append one OSC sequence to global BATCH. $1 is the payload between ESC and
+# ST (e.g. "]4;16;#aabbcc"). Wrapped in tmux passthrough when inside tmux.
+# Built with real ESC bytes and concatenated as plain strings — never
+# expanded with printf '%b'.
+append_batch_seq() {
+  local seq="${ESC}$1${ESC}\\"
+  if [[ -n "${TMUX:-}" ]]; then
+    BATCH="${BATCH}${ESC}Ptmux;${ESC}${seq}${ESC}\\"
+  else
+    BATCH="${BATCH}${seq}"
+  fi
+}
+
+# Build the full escape-sequence batch for the current PALETTE/COLORS into
+# global BATCH (tmux passthrough wrapping included). Sequences are built with
+# real ESC bytes ($'...') so they can be emitted verbatim with printf '%s' —
+# no %-expansion pitfalls.
+build_theme_batch() {
+  local i=0 hex fg bg cursor
+  BATCH=""
+
+  while IFS= read -r hex; do
+    [[ -n "$hex" ]] && append_batch_seq "]4;${i};#${hex}"
+    i=$((i + 1))
+  done <<< "$PALETTE"
+
+  # --interpolate: force the generated 256-color palette (indices 16-255)
+  # with OSC 4, so terminals that don't generate it natively get it anyway.
+  # If the base colors are unusable, degrade to the plain 16-color theme.
+  if [[ -n "$INTERPOLATE" ]] && interpolate_palette; then
+    i=16
+    while IFS= read -r hex; do
+      [[ -n "$hex" ]] || continue
+      append_batch_seq "]4;${i};#${hex}"
+      i=$((i + 1))
+    done <<< "$EXT_PALETTE"
+  fi
+
+  cget foreground; fg="$CV"
+  [[ -n "$fg" ]] && append_batch_seq "]10;#${fg}"
+
+  cget background; bg="$CV"
+  [[ -n "$bg" ]] && append_batch_seq "]11;#${bg}"
+
+  cget cursor
+  [[ -n "$CV" ]] || cget accent
+  [[ -n "$CV" ]] || cget foreground
+  cursor="$CV"
+  [[ -n "$cursor" ]] && append_batch_seq "]12;#${cursor}"
+}
+
+# Emit the batch to the controlling terminal in a single write, so the
+# theme lands atomically: a preview process killed by fzf can leave either
+# nothing applied or everything applied — never a half theme.
+emit_theme_colors() {
+  build_theme_batch
+  [[ -z "$BATCH" ]] && return 0
+
+  if ! printf '%s' "$BATCH" >/dev/tty 2>/dev/null; then
+    printf '%s' "$BATCH"
+  fi
+}
+
+apply_theme() {
+  local file="$1"
+
+  if [[ ! -f "$file" ]]; then
+    echo "error: theme file not found: $file" >&2
+    return 1
+  fi
+
+  parse_colors "$file"
+  resolve_palette
+  emit_theme_colors
+  return 0
+}
+
+# --- preview (used by fzf as the cursor moves over themes) -------------------
+
+# Print a truecolor swatch line for a colors.toml key. If hex is given, use
+# it directly; otherwise look the key up via cget.
+print_swatch() {
+  local label="$1" hex="${2:-}"
+  if [[ -z "$hex" ]]; then
+    cget "$label"
+    hex="$CV"
+  fi
+  [[ -z "$hex" ]] && return 0
+
+  if [[ "$hex" =~ ^[0-9a-fA-F]{6}$ ]]; then
+    hex_rgb "$hex"
+    printf '\033[48;2;%d;%d;%dm      \033[0m %-24s #%s\n' "$R" "$G" "$B" "$label" "$hex"
+  else
+    printf '       %-24s #%s\n' "$label" "$hex"
+  fi
+}
+
+preview_theme() {
+  local theme="$1"
+  local file="$THEMES_DIR/$theme/colors.toml"
+  local hex
+
+  if [[ ! -f "$file" ]]; then
+    echo "No colors.toml for theme '$theme'"
+    return 1
+  fi
+
+  parse_colors "$file"
+  resolve_palette
+
+  printf '\033[1m%s\033[0m' "$theme"
+  cget mode
+  [[ -n "$CV" ]] && printf '  (%s theme)' "$CV"
+  [[ -n "$INTERPOLATE" ]] && printf '  (interpolated 256 forced)'
+  printf '\n\n'
+
+  # Two rows of the resolved ANSI palette: 0-7 normal, 8-15 bright
+  local ansi_idx=0
+  printf '  '
+  while IFS= read -r hex; do
+    if [[ "$hex" =~ ^[0-9a-fA-F]{6}$ ]]; then
+      hex_rgb "$hex"
+      printf '\033[48;2;%d;%d;%dm  \033[0m' "$R" "$G" "$B"
+    else
+      printf '  '
+    fi
+    ansi_idx=$((ansi_idx + 1))
+    if [[ $((ansi_idx % 8)) -eq 0 ]]; then
+      if (( ansi_idx < 16 )); then
+        printf '  ANSI 0-7\n  '
+      else
+        printf '  ANSI 8-15 (bright)\n\n'
+      fi
+    fi
+  done <<< "$PALETTE"
+
+  # Swatch for every color in the file, in file order (so groups like
+  # background/dark_background/darker_background stay together)
+  local key swatch_hex
+  while IFS='=' read -r key swatch_hex; do
+    [[ -n "$key" ]] || continue
+    print_swatch "$key" "$swatch_hex"
+  done <<< "$COLORS"
+
+  # Also apply the colors to the terminal itself, so the window recolors
+  # live while cycling through themes (atomically, in one write)
+  emit_theme_colors
+
+  return 0
+}
+
+pick_theme() {
+  # The preview subprocess never interpolates — the --preview branch in
+  # _omarchy_main force-clears INTERPOLATE to keep the picker responsive.
+  printf '%s\n' "$1" | fzf --height 60% --reverse --border \
+    --prompt "Theme> " --header "Choose a theme:" \
+    --preview "\"$_OMARCHY_SCRIPT\" --preview {}" \
+    --preview-window "right,55%"
+}
+
+# --- theme download ---------------------------------------------------------
+
+# --download-themes: fetch the upstream theme collection into $THEMES_DIR.
+# Downloads every file under themes/ from the omacom/omarchy repo and writes
+# it to $THEMES_DIR/<theme>/<file>, overwriting existing files but never
+# removing anything — custom themes (and extra files in theme dirs) survive.
+# Override the source with OMARCHY_THEMES_REPO / OMARCHY_THEMES_BRANCH.
+_download_themes() {
+  command -v curl >/dev/null 2>&1 || {
+    echo "error: curl is required for --download-themes" >&2
+    return 1
+  }
+
+  local repo="${OMARCHY_THEMES_REPO:-omacom/omarchy}"
+  local branch="${OMARCHY_THEMES_BRANCH:-quattro}"
+  local api="https://api.github.com/repos/$repo/git/trees/$branch?recursive=1"
+  local raw="https://raw.githubusercontent.com/$repo/$branch"
+  local json paths p theme cur="" count n=0
+
+  json="$(curl -fsSL "$api")" || {
+    echo "error: could not fetch theme list from $api" >&2
+    return 1
+  }
+
+  # One blob path per line for everything under themes/. The trees API has a
+  # stable shape ("path" always precedes "type" within each entry), so plain
+  # awk is enough — no jq dependency.
+  paths="$(printf '%s\n' "$json" | awk '
+    /"path":/ { p = $0; sub(/.*"path": "/, "", p); sub(/".*$/, "", p) }
+    /"type":/ {
+      t = $0; sub(/.*"type": "/, "", t); sub(/".*$/, "", t)
+      if (t == "blob" && p ~ /^themes\//) print p
+    }')"
+
+  if [[ -z "$paths" ]]; then
+    echo "error: no themes found under themes/ on $branch" >&2
+    return 1
+  fi
+
+  mkdir -p "$THEMES_DIR" || return 1
+
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
+    theme="${p#themes/}"; theme="${theme%%/*}"
+    if [[ "$theme" != "$cur" ]]; then
+      [[ -n "$cur" ]] && printf '%s: %d file(s)\n' "$cur" "$count"
+      cur="$theme"; count=0
+    fi
+    if ! curl -fsSL --create-dirs "$raw/$p" -o "$THEMES_DIR/${p#themes/}"; then
+      echo "error: failed to download $p" >&2
+      return 1
+    fi
+    count=$((count + 1)); n=$((n + 1))
+  done <<EOF
+$paths
+EOF
+  [[ -n "$cur" ]] && printf '%s: %d file(s)\n' "$cur" "$count"
+  printf 'downloaded %d file(s) into %s\n' "$n" "$THEMES_DIR"
+}
+
+# --- main -------------------------------------------------------------------
+
+_omarchy_main() {
+  local theme="" src="" a
+
+  # --interpolate / --no-interpolate may appear anywhere in the args; strip
+  # them out and set the global flag (rebuild the positional parameters
+  # without them). Interpolation is ON by default.
+  local rest=()
+  for a in "$@"; do
+    case "$a" in
+      --interpolate)    INTERPOLATE=1 ;;
+      --no-interpolate) INTERPOLATE="" ;;
+      *) rest+=("$a") ;;
+    esac
+  done
+  set -- ${rest[@]+"${rest[@]}"}
+
+  # Internal mode used by fzf's --preview. Preview always stays on the fast
+  # base-16 path (user decision, 2026-12-12: previews use --no-interpolate);
+  # interpolation costs ~130ms, which would lag the cursor in the picker.
+  if [[ "${1:-}" == "--preview" ]]; then
+    INTERPOLATE=""
+    preview_theme "${2:-}"
+    return $?
+  fi
+
+  # List available theme names, one per line
+  if [[ "${1:-}" == "--themes" ]]; then
+    local d
+    for d in "$THEMES_DIR"/*/; do
+      [[ -f "$d/colors.toml" ]] || continue
+      basename "$d"
+    done
+    return 0
+  fi
+
+  # Bash-completion support: `omaterm --bash-complete [current-word]`
+  # prints candidate words (flags, or theme names matching the prefix) for a
+  # completion function to consume. Not useful interactively.
+  if [[ "${1:-}" == "--bash-complete" ]]; then
+    local cur="${2:-}" flag name d
+    if [[ "$cur" == -* ]]; then
+      for flag in --apply --bash-complete --download-themes --install --interpolate --no-interpolate --themes; do
+        [[ "$flag" == "$cur"* ]] && printf '%s\n' "$flag"
+      done
+    else
+      if [[ -z "$cur" ]]; then
+        for flag in --apply --bash-complete --download-themes --install --interpolate --no-interpolate --themes; do
+          printf '%s\n' "$flag"
+        done
+      fi
+      for d in "$THEMES_DIR"/*/; do
+        [[ -f "${d}colors.toml" ]] || continue
+        name="$(basename "$d")"
+        if [[ -z "$cur" || "$name" == "$cur"* ]]; then
+          printf '%s\n' "$name"
+        fi
+      done
+    fi
+    return 0
+  fi
+
+  # --install: copy this script to ~/.local/bin/omaterm and write the
+  # bash-completion file. OMARCHY_COMPLETION_DIR overrides where the
+  # completion file goes (default ~/.config/bash_completion.d, which is
+  # what many .bashrc files source).
+  if [[ "${1:-}" == "--install" ]]; then
+    local bin_dir="${OMARCHY_BIN_DIR:-$HOME/.local/bin}"
+    local comp_dir="${OMARCHY_COMPLETION_DIR:-$HOME/.config/bash_completion.d}"
+    local dest="$bin_dir/omaterm" comp_file="$comp_dir/omaterm"
+
+    mkdir -p "$bin_dir" "$comp_dir" || return 1
+
+    # Copy via temp file + mv: works even when $src is a symlink pointing at
+    # $dest (or $dest itself), which plain cp rejects as "same file". The mv
+    # replaces $dest with a regular-file copy.
+    cp "$_OMARCHY_SCRIPT" "$dest.tmp" || return 1
+    mv "$dest.tmp" "$dest" || return 1
+    chmod +x "$dest" || return 1
+
+    cat > "$comp_file" <<'OMATERM_COMPLETION'
+# bash-completion for omaterm (theme picker).
+# Candidate generation is delegated to the script itself:
+#   omaterm --bash-complete <current-word>
+# prints matching flags and/or theme names.
+_omaterm_completion() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=()
+    if command -v omaterm >/dev/null 2>&1; then
+        local line
+        while IFS= read -r line; do
+            COMPREPLY+=("$line")
+        done < <(omaterm --bash-complete "$cur")
+    fi
+}
+complete -F _omaterm_completion omaterm
+OMATERM_COMPLETION
+
+    echo "installed:  $dest"
+    echo "completion: $comp_file"
+    echo "start a new shell (or source ~/.bashrc) to activate completions"
+    return 0
+  fi
+
+  # --download-themes: fetch the upstream theme collection into $THEMES_DIR
+  if [[ "${1:-}" == "--download-themes" ]]; then
+    _download_themes
+    return $?
+  fi
+
+  # --apply: apply the currently persisted theme (no picker, no changes)
+  if [[ "${1:-}" == "--apply" ]]; then
+    if [[ ! -f "$THEME_FILE" ]]; then
+      echo "error: no current theme persisted ($THEME_FILE)" >&2
+      return 1
+    fi
+    apply_theme "$THEME_FILE" || return 1
+
+    # Best-effort: identify which theme the state file matches, so sourced
+    # mode can export the right OMARCHY_THEME name
+    theme="" src=""
+    local d
+    for d in "$THEMES_DIR"/*/; do
+      d="${d%/}"
+      [[ -f "$d/colors.toml" ]] || continue
+      if cmp -s "$d/colors.toml" "$THEME_FILE"; then
+        theme=$(basename "$d")
+        src="$d/colors.toml"
+        break
+      fi
+    done
+    [[ -n "$src" ]] || src="$THEME_FILE"
+
+    OMARCHY_APPLIED_THEME="${theme:-current}"
+    OMARCHY_APPLIED_SRC="$src"
+    return 0
+  fi
+
+  # Resolve the theme's colors.toml from the first argument, if given:
+  #   omaterm tokyo-night                  -> theme name
+  #   omaterm ~/.config/omarchy/themes/nord -> theme directory
+  #   omaterm path/to/colors.toml          -> colors file
+  # With no argument, an fzf picker is used instead.
+  if [[ -n "${1:-}" ]]; then
+    if [[ -f "$1" ]]; then
+      # Direct path to a colors file: apply it as-is
+      apply_theme "$1"
+      return $?
+    elif [[ -d "$1" ]]; then
+      src="$1/colors.toml"
+      theme=$(basename "$1")
+    else
+      theme="$1"
+      src="$THEMES_DIR/$theme/colors.toml"
+    fi
+  else
+    if ! command -v fzf >/dev/null 2>&1; then
+      echo "error: fzf is required to choose a theme (install: brew install fzf)" >&2
+      return 1
+    fi
+    if [[ ! -d "$THEMES_DIR" ]]; then
+      echo "error: themes directory not found: $THEMES_DIR" >&2
+      return 1
+    fi
+
+    local themes
+    themes=$(find "$THEMES_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort)
+    if [[ -z "$themes" ]]; then
+      echo "error: no themes found in $THEMES_DIR" >&2
+      return 1
+    fi
+
+    theme=$(pick_theme "$themes")
+    _pick_rc=$?
+    if [[ $_pick_rc -ne 0 || -z "$theme" ]]; then
+      # User cancelled (Esc/Ctrl-C): restore the persisted current theme so
+      # the window doesn't stay on whatever was previewed last
+      [[ -f "$THEME_FILE" ]] && apply_theme "$THEME_FILE"
+      return 0
+    fi
+    src="$THEMES_DIR/$theme/colors.toml"
+  fi
+
+  if [[ ! -f "$src" ]]; then
+    echo "error: no colors.toml found for '${theme:-$1}' (expected $src)" >&2
+    return 1
+  fi
+
+  # Persist the chosen theme as the current one
+  mkdir -p "$STATE_DIR" || return 1
+  cp "$src" "$THEME_FILE" || return 1
+
+  # Apply it to the terminal/shell
+  apply_theme "$THEME_FILE" || return 1
+
+  OMARCHY_APPLIED_THEME="$theme"
+  OMARCHY_APPLIED_SRC="$src"
+  return 0
+}
+
+# If sourced, run in the current shell (never exit — that would kill the
+# user's shell) and export theme variables so the shell itself is themed.
+if (return 0 2>/dev/null); then
+  _omarchy_main "$@"
+  _omarchy_rc=$?
+
+  if [[ $_omarchy_rc -eq 0 && -n "${OMARCHY_APPLIED_THEME:-}" ]]; then
+    parse_colors "$OMARCHY_APPLIED_SRC"
+
+    export OMARCHY_THEME="$OMARCHY_APPLIED_THEME"
+    export OMARCHY_THEME_DIR="$(dirname "$OMARCHY_APPLIED_SRC")"
+    export OMARCHY_COLORS_FILE="$OMARCHY_APPLIED_SRC"
+    cget background; export OMARCHY_BACKGROUND="#$CV"
+    cget foreground; export OMARCHY_FOREGROUND="#$CV"
+    cget accent;     export OMARCHY_ACCENT="#$CV"
+
+    # Export every parsed color as OMARCHY_COLOR_<KEY>
+    while IFS='=' read -r _key _val; do
+      [[ -n "$_key" ]] || continue
+      export "OMARCHY_COLOR_$(printf '%s' "$_key" | tr '[:lower:]' '[:upper:]')=$_val"
+    done <<< "$COLORS"
+
+    unset OMARCHY_APPLIED_THEME OMARCHY_APPLIED_SRC
+  fi
+
+  return "$_omarchy_rc"
+else
+  _omarchy_main "$@"
+  exit $?
+fi
