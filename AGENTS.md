@@ -64,16 +64,20 @@ asks.** (An earlier agent started one unprompted; the user did not want it.)
   (modifiers, stripped from anywhere in the args; interpolation defaults to
   on), `--preview <theme>` (internal, used by fzf `--preview`; force-clears
   `INTERPOLATE` to stay fast), `--themes` (list
-  theme names), `--bash-complete [word]`
+  theme names), `--complete [word]`
   (prints flag/theme candidates for the completion function),
   `--download-themes` (`_download_themes`: one GitHub trees-API call lists
   blobs under `themes/` on omacom/omarchy@quattro, then curl each file from
   raw.githubusercontent — overwrites but never deletes, so custom themes like
   default-dark survive; source overridable via `OMARCHY_THEMES_REPO` /
   `OMARCHY_THEMES_BRANCH`), `--install`
-  (copies the script to `~/.local/bin/omaterm` and writes the bash-completion
-  file to `~/.config/bash_completion.d/omaterm`; `OMARCHY_BIN_DIR` /
-  `OMARCHY_COMPLETION_DIR` override), colors-file path (apply as-is), theme
+  (copies the script to `~/.local/bin/omaterm` and writes a **bash+zsh
+  polyglot** completion file to `~/.config/bash_completion.d/omaterm`:
+  the bash branch (`complete -F`) is what bash-completion.d consumes; zsh
+  never reads that dir, so zsh users source the same file from ~/.zshrc
+  after compinit and get the compdef/compadd branch. Both branches are
+  parseable by both shells — verify with `bash -n`/`zsh -n` before touching
+  them. `OMARCHY_BIN_DIR` / `OMARCHY_COMPLETION_DIR` override), colors-file path (apply as-is), theme
   directory, theme name, or fzf picker when no arg. Cancel (Esc) restores the
   persisted theme.
 - Bottom of file: sourced-vs-executed dispatch (`(return 0 2>/dev/null)`).

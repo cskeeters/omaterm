@@ -4,7 +4,7 @@
 
 Pick a terminal theme with [`fzf`](https://github.com/junegunn/fzf), get a live preview as you move through the list, and have the theme applied to your terminal window instantly — plus persisted so it's the current theme everywhere else.
 
-One script, no dependencies beyond `fzf`, works under bash 3.2+.
+One script, no dependencies beyond `fzf`, works under bash 3.2+ and zsh.
 
 <img src="omaterm-demo.gif" alt="omaterm demo: downloading themes, applying them live, and the fzf picker" width="800">
 
@@ -14,7 +14,23 @@ One script, no dependencies beyond `fzf`, works under bash 3.2+.
 ./omaterm --install
 ```
 
-This copies the script to `~/.local/bin/omaterm` and writes a bash-completion file to `~/.config/bash_completion.d/omaterm` (so theme names and flags complete with `<TAB>`).
+This copies the script to `~/.local/bin/omaterm` and writes a completion file to `~/.config/bash_completion.d/omaterm` (so theme names and flags complete with `<TAB>`).
+
+### Shell completion
+
+The completion file works with both bash and zsh:
+
+**bash** — nothing to do if your `~/.bashrc` sources `~/.config/bash_completion.d/*` (many do). Start a new shell.
+
+**zsh** — zsh doesn't read that directory, so source the file from `~/.zshrc`:
+
+```zsh
+# omaterm completion (needs the zsh completion system loaded first)
+autoload -Uz compinit && compinit
+source ~/.config/bash_completion.d/omaterm
+```
+
+If your zsh setup already runs `compinit` (oh-my-zsh, zinit, etc.), just add the `source` line after it. If compinit was never loaded, the file loads silently and does nothing — no errors.
 
 ## Usage
 
@@ -66,7 +82,7 @@ Downloads the theme collection from the [omacom/omarchy](https://github.com/omac
 
 ## Sourcing instead of executing
 
-Source the script to apply the theme *and* export the colors into your current shell session:
+Source the script to apply the theme *and* export the colors into your current shell session (bash or zsh):
 
 ```bash
 source omaterm nord

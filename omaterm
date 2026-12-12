@@ -9,8 +9,8 @@
 #   omaterm <dir>           # theme directory
 #   omaterm <file.toml>     # apply a colors file as-is
 #   omaterm --apply         # apply the currently persisted theme (no picker)
-#   omaterm --bash-complete # print completion candidates (for bash-completion)
-#   omaterm --install       # copy to ~/.local/bin + install bash completion
+#   omaterm --complete      # print completion candidates (for shell completion)
+#   omaterm --install       # copy to ~/.local/bin + install bash/zsh completion
 #   omaterm --download-themes # fetch upstream themes into the themes dir
 #
 # Flags (usable with any of the above, e.g. `omaterm --no-interpolate nord`):
@@ -661,18 +661,18 @@ _omarchy_main() {
     return 0
   fi
 
-  # Bash-completion support: `omaterm --bash-complete [current-word]`
+  # Shell-completion support: `omaterm --complete [current-word]`
   # prints candidate words (flags, or theme names matching the prefix) for a
   # completion function to consume. Not useful interactively.
-  if [[ "${1:-}" == "--bash-complete" ]]; then
+  if [[ "${1:-}" == "--complete" ]]; then
     local cur="${2:-}" flag name d
     if [[ "$cur" == -* ]]; then
-      for flag in --apply --bash-complete --download-themes --install --interpolate --no-interpolate --themes; do
+      for flag in --apply --complete --download-themes --install --interpolate --no-interpolate --themes; do
         [[ "$flag" == "$cur"* ]] && printf '%s\n' "$flag"
       done
     else
       if [[ -z "$cur" ]]; then
-        for flag in --apply --bash-complete --download-themes --install --interpolate --no-interpolate --themes; do
+        for flag in --apply --complete --download-themes --install --interpolate --no-interpolate --themes; do
           printf '%s\n' "$flag"
         done
       fi
@@ -705,27 +705,46 @@ _omarchy_main() {
     mv "$dest.tmp" "$dest" || return 1
     chmod +x "$dest" || return 1
 
+    # Polyglot file: the bash branch is what bash-completion.d consumes;
+    # zsh never reads that directory, so a zsh user sources the same file
+    # from ~/.zshrc (after compinit) and gets the compdef/compadd branch.
+    # Both branches are parseable by both shells (verified with bash -n /
+    # zsh -n); the shell guard picks one at runtime.
     cat > "$comp_file" <<'OMATERM_COMPLETION'
-# bash-completion for omaterm (theme picker).
+# omaterm completion (bash + zsh).
 # Candidate generation is delegated to the script itself:
-#   omaterm --bash-complete <current-word>
+#   omaterm --complete <current-word>
 # prints matching flags and/or theme names.
-_omaterm_completion() {
-    local cur="${COMP_WORDS[COMP_CWORD]}"
-    COMPREPLY=()
-    if command -v omaterm >/dev/null 2>&1; then
-        local line
-        while IFS= read -r line; do
-            COMPREPLY+=("$line")
-        done < <(omaterm --bash-complete "$cur")
+if [ -n "${ZSH_VERSION:-}" ]; then
+    # zsh: only register when the completion system is loaded; otherwise
+    # degrade silently instead of erroring.
+    if type compdef >/dev/null 2>&1; then
+        _omaterm() {
+            local -a _cands
+            _cands=(${(f)"$(omaterm --complete "$words[$CURRENT]")"})
+            compadd -a _cands
+        }
+        compdef _omaterm omaterm
     fi
-}
-complete -F _omaterm_completion omaterm
+else
+    _omaterm_completion() {
+        local cur="${COMP_WORDS[COMP_CWORD]}"
+        COMPREPLY=()
+        if command -v omaterm >/dev/null 2>&1; then
+            local line
+            while IFS= read -r line; do
+                COMPREPLY+=("$line")
+            done < <(omaterm --complete "$cur")
+        fi
+    }
+    complete -F _omaterm_completion omaterm
+fi
 OMATERM_COMPLETION
 
     echo "installed:  $dest"
     echo "completion: $comp_file"
-    echo "start a new shell (or source ~/.bashrc) to activate completions"
+    echo "bash: start a new shell (or source ~/.bashrc) to activate"
+    echo "zsh:  source $comp_file from ~/.zshrc (after compinit)"
     return 0
   fi
 
